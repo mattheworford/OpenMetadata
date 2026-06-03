@@ -1056,7 +1056,7 @@ public abstract class EntityCsv<T extends EntityInterface> {
 
       // Validate entity against platform rules (for BOTH dry run and actual import)
       if (isUpdate) {
-        RuleEngine.getInstance().evaluateUpdate(original, entity);
+        evaluateUpdateRules(repository, original, entity);
       } else {
         RuleEngine.getInstance().evaluate(entity);
       }
@@ -1121,6 +1121,33 @@ public abstract class EntityCsv<T extends EntityInterface> {
     }
   }
 
+  /**
+   * Import rows for entities with an inherited domain carry no explicit domain, while the existing
+   * entity loaded via {@link EntityRepository#findMatchForImport} is not hydrated with inherited
+   * fields. Platform rules such as "Data Product Domain Validation" would then see an empty domain
+   * on the updated entity and treat it as a mismatch. Resolve the inherited domains the same way
+   * the single-entity edit path does, only for rule evaluation, leaving the persisted row untouched.
+   */
+  private void evaluateUpdateRules(
+      EntityRepository<?> repository, EntityInterface original, EntityInterface entity) {
+    if (!nullOrEmpty(entity.getDataProducts()) && nullOrEmpty(entity.getDomains())) {
+      EntityInterface hydrated =
+          repository.getForInheritance(
+              original.getId(), repository.getFields(Entity.FIELD_DOMAINS), Include.ALL);
+      if (hydrated != null && !nullOrEmpty(hydrated.getDomains())) {
+        List<EntityReference> importedDomains = entity.getDomains();
+        entity.setDomains(hydrated.getDomains());
+        try {
+          RuleEngine.getInstance().evaluateUpdate(original, entity);
+        } finally {
+          entity.setDomains(importedDomains);
+        }
+        return;
+      }
+    }
+    RuleEngine.getInstance().evaluateUpdate(original, entity);
+  }
+
   @Transaction
   protected void createEntity(
       CSVPrinter resultsPrinter, CSVRecord csvRecord, EntityInterface entity, String type)
@@ -1149,7 +1176,7 @@ public abstract class EntityCsv<T extends EntityInterface> {
 
       // Validate entity against platform rules (for BOTH dry run and actual import)
       if (isUpdate) {
-        RuleEngine.getInstance().evaluateUpdate(original, entity);
+        evaluateUpdateRules(repository, original, entity);
       } else {
         RuleEngine.getInstance().evaluate(entity);
       }

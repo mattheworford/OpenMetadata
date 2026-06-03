@@ -40,15 +40,18 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.openmetadata.common.utils.CommonUtil;
 import org.openmetadata.schema.EntityInterface;
+import org.openmetadata.schema.configuration.EntityRulesSettings;
 import org.openmetadata.schema.entity.data.DatabaseSchema;
 import org.openmetadata.schema.entity.data.GlossaryTerm;
 import org.openmetadata.schema.entity.data.StoredProcedure;
 import org.openmetadata.schema.entity.data.Table;
+import org.openmetadata.schema.entity.domains.DataProduct;
 import org.openmetadata.schema.entity.domains.Domain;
 import org.openmetadata.schema.entity.teams.AuthenticationMechanism;
 import org.openmetadata.schema.entity.teams.Team;
 import org.openmetadata.schema.entity.teams.User;
 import org.openmetadata.schema.exception.JsonParsingException;
+import org.openmetadata.schema.settings.SettingsType;
 import org.openmetadata.schema.type.ApiStatus;
 import org.openmetadata.schema.type.AssetCertification;
 import org.openmetadata.schema.type.ChangeEvent;
@@ -56,6 +59,8 @@ import org.openmetadata.schema.type.Column;
 import org.openmetadata.schema.type.EntityReference;
 import org.openmetadata.schema.type.EntityStatus;
 import org.openmetadata.schema.type.EventType;
+import org.openmetadata.schema.type.Include;
+import org.openmetadata.schema.type.SemanticsRule;
 import org.openmetadata.schema.type.StoredProcedureLanguage;
 import org.openmetadata.schema.type.TagLabel;
 import org.openmetadata.schema.type.csv.CsvDocumentation;
@@ -70,8 +75,10 @@ import org.openmetadata.service.jdbi3.CollectionDAO;
 import org.openmetadata.service.jdbi3.DatabaseSchemaRepository;
 import org.openmetadata.service.jdbi3.EntityRepository;
 import org.openmetadata.service.jdbi3.StoredProcedureRepository;
+import org.openmetadata.service.jdbi3.SystemRepository;
 import org.openmetadata.service.jdbi3.TableRepository;
 import org.openmetadata.service.jdbi3.UserRepository;
+import org.openmetadata.service.resources.settings.SettingsCache;
 import org.openmetadata.service.rules.RuleEngine;
 import org.openmetadata.service.search.SearchRepository;
 import org.openmetadata.service.util.AsyncService;
@@ -2925,5 +2932,140 @@ public class EntityCsvTest {
       }
       throw new RuntimeException(e.getCause());
     }
+  }
+
+  @Test
+  void test_bulkEditInheritedDomainWithMatchingDataProductPassesRule() throws IOException {
+    EntityReference inheritedDomain = ref(Entity.DOMAIN, "finance");
+    DataProductImportScenario scenario =
+        importTableUpdateWithInheritedDomain(inheritedDomain, inheritedDomain);
+
+    assertEquals(0, scenario.testCsv().importResult.getNumberOfRowsFailed());
+    assertEquals(1, scenario.testCsv().importResult.getNumberOfRowsPassed());
+    assertEquals(ENTITY_UPDATED, scenario.testCsv().pendingCsvResults.get(scenario.csvRecord()));
+    assertTrue(
+        nullOrEmpty(scenario.importedEntity().getDomains()),
+        "Inherited domains used only for validation must not be persisted onto the entity");
+    Mockito.verify(scenario.repository())
+        .getForInheritance(Mockito.any(), Mockito.any(), Mockito.eq(Include.ALL));
+  }
+
+  @Test
+  void test_bulkEditInheritedDomainWithMismatchedDataProductFailsRule() throws IOException {
+    EntityReference inheritedDomain = ref(Entity.DOMAIN, "finance");
+    EntityReference unrelatedDomain = ref(Entity.DOMAIN, "marketing");
+    DataProductImportScenario scenario =
+        importTableUpdateWithInheritedDomain(inheritedDomain, unrelatedDomain);
+
+    assertSummary(scenario.testCsv().importResult, ApiStatus.FAILURE, 1, 0, 1);
+    String failureMessage = scenario.testCsv().pendingCsvResults.get(scenario.csvRecord());
+    assertNotNull(failureMessage);
+    assertTrue(
+        failureMessage.contains("Data Product Domain Validation"),
+        "Genuine Data Product / domain mismatch must still fail: " + failureMessage);
+  }
+
+  private record DataProductImportScenario(
+      TestCsv testCsv,
+      Table importedEntity,
+      CSVRecord csvRecord,
+      EntityRepository<EntityInterface> repository) {}
+
+  @SuppressWarnings("unchecked")
+  private DataProductImportScenario importTableUpdateWithInheritedDomain(
+      EntityReference inheritedDomain, EntityReference dataProductDomain) throws IOException {
+    EntityReference dataProductRef = ref(Entity.DATA_PRODUCT, "salesDataProduct");
+    DataProduct dataProduct =
+        new DataProduct()
+            .withId(dataProductRef.getId())
+            .withName("salesDataProduct")
+            .withFullyQualifiedName("salesDataProduct")
+            .withDomains(List.of(dataProductDomain));
+
+    Table updatedEntity =
+        new Table()
+            .withId(UUID.randomUUID())
+            .withName("orders")
+            .withFullyQualifiedName("service.db.schema.orders")
+            .withDataProducts(new ArrayList<>(List.of(dataProductRef)))
+            .withDomains(new ArrayList<>());
+    Table originalEntity =
+        new Table()
+            .withId(UUID.randomUUID())
+            .withName("orders")
+            .withFullyQualifiedName("service.db.schema.orders");
+    Table hydratedEntity =
+        new Table()
+            .withId(originalEntity.getId())
+            .withName("orders")
+            .withFullyQualifiedName("service.db.schema.orders")
+            .withDomains(
+                List.of(
+                    new EntityReference()
+                        .withId(inheritedDomain.getId())
+                        .withType(Entity.DOMAIN)
+                        .withName(inheritedDomain.getName())
+                        .withFullyQualifiedName(inheritedDomain.getName())
+                        .withInherited(true)));
+
+    TestCsv testCsv = new TestCsv();
+    testCsv.enableProcessing();
+    testCsv.setDryRun(true);
+    CSVRecord csvRecord = singleRecord(testCsv, updatedEntity.getFullyQualifiedName(), "", "");
+
+    EntityRepository<EntityInterface> repository = mock(EntityRepository.class);
+    EntityRulesSettings rulesSettings =
+        new EntityRulesSettings().withEntitySemantics(List.of(dataProductDomainValidationRule()));
+
+    try (MockedStatic<Entity> entityStatic = Mockito.mockStatic(Entity.class);
+        MockedStatic<SettingsCache> settingsCache = Mockito.mockStatic(SettingsCache.class);
+        MockedStatic<ValidatorUtil> validatorUtil = Mockito.mockStatic(ValidatorUtil.class)) {
+      entityStatic.when(() -> Entity.getEntityRepository(Entity.TABLE)).thenReturn(repository);
+      for (String ignoredType : List.of(Entity.USER, Entity.TEAM, Entity.PERSONA, Entity.BOT)) {
+        EntityRepository<EntityInterface> ignoredRepo = mock(EntityRepository.class);
+        Mockito.doReturn(User.class).when(ignoredRepo).getEntityClass();
+        entityStatic.when(() -> Entity.getEntityRepository(ignoredType)).thenReturn(ignoredRepo);
+      }
+      entityStatic.when(Entity::getSystemRepository).thenReturn(mock(SystemRepository.class));
+      entityStatic
+          .when(
+              () ->
+                  Entity.getEntities(
+                      Mockito.anyList(), Mockito.eq("domains"), Mockito.eq(Include.NON_DELETED)))
+          .thenReturn(List.of(dataProduct));
+      settingsCache
+          .when(
+              () ->
+                  SettingsCache.getSetting(
+                      SettingsType.ENTITY_RULES_SETTINGS, EntityRulesSettings.class))
+          .thenReturn(rulesSettings);
+      validatorUtil.when(() -> ValidatorUtil.validate(Mockito.any())).thenReturn(null);
+
+      Mockito.when(repository.findMatchForImport(Mockito.any())).thenReturn(originalEntity);
+      Mockito.when(
+              repository.getForInheritance(Mockito.any(), Mockito.any(), Mockito.eq(Include.ALL)))
+          .thenReturn(hydratedEntity);
+
+      testCsv.queueEntity(csvRecord, updatedEntity);
+    }
+    return new DataProductImportScenario(testCsv, updatedEntity, csvRecord, repository);
+  }
+
+  private static SemanticsRule dataProductDomainValidationRule() {
+    return new SemanticsRule()
+        .withName("Data Product Domain Validation")
+        .withDescription("Validates that Data Products assigned to an entity match the domains.")
+        .withRule(
+            "{\"validateDataProductDomainMatch\":[{\"var\":\"dataProducts\"},{\"var\":\"domains\"}]}")
+        .withEnabled(true)
+        .withIgnoredEntities(List.of(Entity.USER, Entity.TEAM, Entity.PERSONA, Entity.BOT));
+  }
+
+  private static EntityReference ref(String type, String name) {
+    return new EntityReference()
+        .withId(UUID.randomUUID())
+        .withType(type)
+        .withName(name)
+        .withFullyQualifiedName(name);
   }
 }
